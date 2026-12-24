@@ -1,8 +1,8 @@
 package simulation
 
 import (
-	"fmt"
 	_ "embed"
+	"fmt"
 
 	"github.com/HarshalPatel1972/spectra/internal/graph"
 	"gopkg.in/yaml.v3"
@@ -58,7 +58,11 @@ type matrix struct {
 var compatibilityMatrix matrix
 
 func init() {
-	_ = yaml.Unmarshal(compatibilityYAML, &compatibilityMatrix)
+	// The file is embedded at build time, so a parse error is a packaging
+	// bug: fail loudly instead of running with no data.
+	if err := yaml.Unmarshal(compatibilityYAML, &compatibilityMatrix); err != nil {
+		panic(fmt.Sprintf("spectra: embedded compatibility matrix is invalid: %v", err))
+	}
 }
 
 func checkCompatibility(from, to, context string) bool {

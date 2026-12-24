@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bufio"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -257,8 +258,18 @@ func ScanCodeFiles(root string, excludes []string, registry *detector.PatternReg
 	return findings, stats, nil
 }
 
-// scanFileLines reads a file line by line and matches each line against the
-// provided patterns. Returns findings for all matches.
+// maxLineBytes caps how much of one line is kept for matching. The rest of a
+// longer line (minified bundles, data dumps) is skipped so the file is still
+// scanned instead of failing with "token too long".
+const maxLineBytes = 1024 * 1024
+
+// keySizeWindow is how many lines before and after a match are searched for a
+// key size.
+const keySizeWindow = 3
+
+// scanFileLines streams a file line by line and matches each line against the
+// provided patterns. Only the lines around the current one are kept in memory,
+// so large files don't have to fit in RAM. Returns findings for all matches.
 func scanFileLines(absPath, relPath, language string, patterns []detector.PatternEntry) ([]Finding, error) {
 	f, err := os.Open(absPath)
 	if err != nil {
@@ -267,16 +278,6 @@ func scanFileLines(absPath, relPath, language string, patterns []detector.Patter
 	defer f.Close()
 
 	var findings []Finding
-	var lines []string
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024) // up to 1MB lines
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
 
 	// Track consecutive duplicate findings for deduplication.
 	type dedupKey struct {
@@ -286,76 +287,143 @@ func scanFileLines(absPath, relPath, language string, patterns []detector.Patter
 	var lastFindingIdx int = -1
 	consecutiveCount := 0
 
-	for lineNum, line := range lines {
+	// window holds lines window[0..] with line indexes windowStart.. so a
+	// line can be matched once the keySizeWindow lines after it are read.
+	var window []string
+	windowStart := 0
+
+	processLine := func(lineNum int) {
+		line := window[lineNum-windowStart]
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			// Reset consecutive tracking on blank lines.
 			lastKey = dedupKey{}
 			consecutiveCount = 0
-			continue
+			return
 		}
 
 		for _, entry := range patterns {
 			for _, re := range entry.Patterns {
-				if re.MatchString(line) {
-					algo := entry.Algorithm
-					canonical, found := detector.NormaliseAlgorithm(algo)
-					if !found {
-						continue
-					}
-					info, ok := detector.LookupAlgorithm(canonical)
-					if !ok {
-						continue
-					}
-
-					// Deduplication: collapse consecutive matches for the
-					// same algorithm into a single finding with incremented
-					// occurrence count.
-					key := dedupKey{algorithm: canonical}
-					if key == lastKey && consecutiveCount > 0 && lastFindingIdx >= 0 {
-						findings[lastFindingIdx].OccurrenceCount++
-						consecutiveCount++
-						goto nextLine
-					}
-
-					// Build line content, redact if sensitive.
-					lineContent := trimmed
-					if isSensitiveLine(lineContent) {
-						lineContent = "[REDACTED]"
-					}
-
-					// Extract key size from nearby lines (±3 lines).
-					keySize := extractKeySize(lines, lineNum)
-
-					findings = append(findings, Finding{
-						ID:              uuid.New().String(),
-						Algorithm:       canonical,
-						AlgorithmInfo:   info,
-						Source:          detector.SourceCode,
-						FilePath:        relPath,
-						LineNumber:      lineNum + 1,
-						LineContent:     lineContent,
-						Language:        language,
-						KeySize:         keySize,
-						OccurrenceCount: 1,
-					})
-
-					lastFindingIdx = len(findings) - 1
-					lastKey = key
-					consecutiveCount = 1
-					goto nextLine
+				if !re.MatchString(line) {
+					continue
 				}
+				algo := entry.Algorithm
+				canonical, found := detector.NormaliseAlgorithm(algo)
+				if !found {
+					continue
+				}
+				info, ok := detector.LookupAlgorithm(canonical)
+				if !ok {
+					continue
+				}
+
+				// Deduplication: collapse consecutive matches for the
+				// same algorithm into a single finding with incremented
+				// occurrence count.
+				key := dedupKey{algorithm: canonical}
+				if key == lastKey && consecutiveCount > 0 && lastFindingIdx >= 0 {
+					findings[lastFindingIdx].OccurrenceCount++
+					consecutiveCount++
+					return
+				}
+
+				// Build line content, redact if sensitive.
+				lineContent := trimmed
+				if isSensitiveLine(lineContent) {
+					lineContent = "[REDACTED]"
+				}
+
+				// Extract key size from nearby lines (±keySizeWindow lines).
+				keySize := extractKeySize(window, lineNum-windowStart)
+
+				findings = append(findings, Finding{
+					ID:              uuid.New().String(),
+					Algorithm:       canonical,
+					AlgorithmInfo:   info,
+					Source:          detector.SourceCode,
+					FilePath:        relPath,
+					LineNumber:      lineNum + 1,
+					LineContent:     lineContent,
+					Language:        language,
+					KeySize:         keySize,
+					OccurrenceCount: 1,
+				})
+
+				lastFindingIdx = len(findings) - 1
+				lastKey = key
+				consecutiveCount = 1
+				return
 			}
 		}
 
 		// No match on this line resets consecutive tracking.
 		lastKey = dedupKey{}
 		consecutiveCount = 0
+	}
 
-	nextLine:
+	reader := bufio.NewReaderSize(f, 64*1024)
+	nextToProcess := 0
+	lineCount := 0
+	for {
+		line, readErr := readCappedLine(reader, maxLineBytes)
+		if readErr != nil && readErr != io.EOF {
+			return nil, readErr
+		}
+		if readErr == io.EOF && line == nil {
+			break
+		}
+
+		window = append(window, string(line))
+		lineCount++
+
+		// Match every line whose following context is now in the window.
+		for ; nextToProcess+keySizeWindow < lineCount; nextToProcess++ {
+			processLine(nextToProcess)
+		}
+
+		// Drop lines no longer needed as context for unmatched lines.
+		if drop := nextToProcess - keySizeWindow - windowStart; drop > 0 {
+			window = append(window[:0], window[drop:]...)
+			windowStart += drop
+		}
+
+		if readErr == io.EOF {
+			break
+		}
+	}
+	for ; nextToProcess < lineCount; nextToProcess++ {
+		processLine(nextToProcess)
 	}
 
 	return findings, nil
+}
+
+// readCappedLine reads one line without its line ending. At most max bytes of
+// the line are returned; the rest of an over-long line is read and dropped.
+// It returns (nil, io.EOF) when there is nothing left to read.
+func readCappedLine(r *bufio.Reader, max int) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if err != nil {
+			if err == io.EOF && line != nil {
+				return line, nil
+			}
+			return line, err
+		}
+		if room := max - len(line); room > 0 {
+			if len(chunk) > room {
+				chunk = chunk[:room]
+			}
+			line = append(line, chunk...)
+		}
+		if line == nil {
+			line = []byte{}
+		}
+		if !isPrefix {
+			return line, nil
+		}
+	}
 }
 
 // extractKeySize looks in a window of ±3 lines around the given line index for

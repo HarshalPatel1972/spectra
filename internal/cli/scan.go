@@ -110,9 +110,6 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Resolve effective concurrency.
-	_ = config.EffectiveConcurrency(cfg)
-
 	// Create output directory if file-based formats are requested.
 	if needsOutputDir(cfg.Output.Formats) {
 		if err := os.MkdirAll(cfg.Output.Dir, 0o755); err != nil {

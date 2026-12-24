@@ -2,6 +2,7 @@ package compliance
 
 import (
 	_ "embed"
+	"fmt"
 	"strings"
 
 	"github.com/HarshalPatel1972/spectra/internal/persistence"
@@ -36,7 +37,11 @@ type ruleConfig struct {
 var config ruleConfig
 
 func init() {
-	_ = yaml.Unmarshal(complianceRulesYAML, &config)
+	// The file is embedded at build time, so a parse error is a packaging
+	// bug: fail loudly instead of running with no data.
+	if err := yaml.Unmarshal(complianceRulesYAML, &config); err != nil {
+		panic(fmt.Sprintf("spectra: embedded compliance rules is invalid: %v", err))
+	}
 }
 
 // EvaluateFindings evaluates findings against compliance rules and generates gaps.
