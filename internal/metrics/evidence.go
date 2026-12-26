@@ -2,6 +2,7 @@ package metrics
 
 import (
 	_ "embed"
+	"fmt"
 
 	"gopkg.in/yaml.v3"
 )
@@ -22,7 +23,11 @@ type evidenceConfig struct {
 var eConfig evidenceConfig
 
 func init() {
-	_ = yaml.Unmarshal(evidenceYAML, &eConfig)
+	// The file is embedded at build time, so a parse error is a packaging
+	// bug: fail loudly instead of running with no data.
+	if err := yaml.Unmarshal(evidenceYAML, &eConfig); err != nil {
+		panic(fmt.Sprintf("spectra: embedded evidence.yaml is invalid: %v", err))
+	}
 }
 
 // GetEvidence returns a list of evidence items for a given algorithm.
